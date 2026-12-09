@@ -147,3 +147,80 @@ jobs:
             367740899248.dkr.ecr.ap-southeast-2.amazonaws.com/opentelemetry-demo:${{ github.sha }}-${{ github.run_id }}-${{ matrix.service }}
           cache-from: type=gha,scope=${{ matrix.service }}
           cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+
+  # Automatically update the private GitOps repository after images are pushed.
+  update-gitops:
+    name: Update GitOps repository
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    permissions:
+      contents: read
+
+    steps:
+      # Checkout the private Infrastructure repository.
+      - name: Checkout GitOps repository
+        uses: actions/checkout@v4
+        with:
+          repository: moaazsaleemdevops-pixel/otel-aws-observability-project
+          ref: main
+          path: gitops-repo
+          token: ${{ secrets.INFRA_REPO_TOKEN }}
+
+      # Update the common image tag in Helm values.
+      - name: Update GitOps image tag
+        env:
+          IMAGE_TAG: ${{ github.sha }}-${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          path = Path("gitops-repo/gitops/applications/otel-demo/values.yaml")
+
+          if not path.exists():
+              raise SystemExit(f"Values file not found: {path}")
+
+          content = path.read_text()
+
+          pattern = (
+              r'(?ms)(^default:\s*\n\s+image:\s*\n'
+              r'\s+repository:\s*[^\n]+\n\s+tag:\s*")[^"]+(")'
+          )
+
+          updated, count = re.subn(
+              pattern,
+              lambda match: (
+                  match.group(1) + os.environ["IMAGE_TAG"] + match.group(2)
+              ),
+              content,
+              count=1
+          )
+
+          if count != 1:
+              raise SystemExit(
+                  f"Expected exactly one default image tag, found {count}"
+              )
+
+          path.write_text(updated)
+          print("Updated image tag:", os.environ["IMAGE_TAG"])
+          PY
+
+      # Commit and push the updated values.yaml.
+      - name: Commit and push GitOps update
+        working-directory: gitops-repo
+        env:
+          IMAGE_TAG: ${{ github.sha }}-${{ github.run_id }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add gitops/applications/otel-demo/values.yaml
+
+          if git diff --cached --quiet; then
+            echo "No GitOps changes to commit."
+            exit 0
+          fi
+
+          git commit -m "chore(gitops): update image tag to ${IMAGE_TAG}"
+          git push origin main
